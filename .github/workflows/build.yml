@@ -1,0 +1,116 @@
+name: Build Custom Linux ISO
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Free Disk Space
+        run: |
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+          sudo rm -rf "/usr/local/share/boost"
+          sudo apt-get clean
+
+      - name: Install Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y live-build debootstrap squashfs-tools xorriso wget curl
+
+      - name: Configure Live OS Build
+        run: |
+          mkdir build && cd build
+          lb config \
+            --architectures amd64 \
+            --distribution bookworm \
+            --binary-images iso-hybrid \
+            --archive-areas "main contrib non-free non-free-firmware" \
+            --bootloader grub-efi
+
+          # パッケージリストの設定
+          mkdir -p config/package-lists
+          cat << 'EOF' > config/package-lists/my-packages.list.chroot
+          # デスクトップ環境 (GUI)
+          task-xfce-desktop
+          xorg
+          
+          # 日本語完全対応
+          locales
+          task-japanese
+          task-japanese-desktop
+          fcitx5
+          fcitx5-mozc
+          fonts-noto-cjk
+          
+          # ユーティリティ・ブラウザ
+          curl
+          wget
+          git
+          flatpak
+          cabextract
+          
+          # Wine / x86/x64 エミュレーション基礎
+          wine
+          wine64
+          EOF
+
+      - name: Custom Chroot Setup (Wine / Box64 / Apps)
+        run: |
+          cd build
+          mkdir -p config/includes.chroot/etc/skel/Desktop
+          mkdir -p config/hooks/live
+
+          # インストール後・起動時スクリプト（Chroot内実行）
+          cat << 'EOF' > config/hooks/live/0100-install-apps.hook.chroot
+          #!/bin/sh
+          set -e
+
+          # 日本語ロケールのデフォルト化
+          echo "ja_JP.UTF-8 UTF-8" > /etc/locale.gen
+          locale-gen
+          update-locale LANG=ja_JP.UTF-8
+
+          # Fcitx5 (日本語入力) を自動起動に設定
+          mkdir -p /etc/skel/.config/autostart
+          cat << 'AUTOSTART' > /etc/skel/.config/autostart/fcitx5.desktop
+          [Desktop Entry]
+          Type=Application
+          Name=Fcitx5
+          Exec=fcitx5 -d
+          AUTOSTART
+
+          # Google Chrome インストール
+          wget -q https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          apt-get install -y ./google-chrome-stable_current_amd64.deb || apt-get install -f -y
+          rm google-chrome-stable_current_amd64.deb
+
+          # VSCode インストール
+          wget -qO- https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > /etc/apt/trusted.gpg.d/microsoft.gpg
+          echo "deb [arch=amd64] https://packages.microsoft.com/repos/code stable main" > /etc/apt/sources.list.d/vscode.list
+          apt-get update
+          apt-get install -y code
+
+          # Pi-Apps インストール準備スクリプトの配置
+          # (live-build中に完全実行が難しいため、起動時セットアップを推奨)
+          EOF
+
+          chmod +x config/hooks/live/0100-install-apps.hook.chroot
+
+      - name: Build ISO Image
+        run: |
+          cd build
+          sudo lb build
+
+      - name: Upload ISO Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Custom-Linux-ISO
+          path: build/*.iso
